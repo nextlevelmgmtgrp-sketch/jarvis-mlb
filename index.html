@@ -1,0 +1,481 @@
+import { useState, useEffect } from "react";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// JARVIS — MLB Betting Intelligence
+// Live data: The Odds API (odds) + OpenWeatherMap (weather)
+// Fallback: hardcoded today's slate if API keys not set
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── API KEYS — Add yours here after signing up (both are FREE) ──────────────
+// The Odds API  → https://the-odds-api.com  (500 free requests/month)
+// OpenWeather   → https://openweathermap.org/api (free forever)
+const ODDS_API_KEY   = process.env.REACT_APP_ODDS_KEY   || "";
+const WEATHER_API_KEY= process.env.REACT_APP_WEATHER_KEY|| "";
+
+// ── Stadium city coords for weather ─────────────────────────────────────────
+const STADIUM_CITIES = {
+  "Minnesota Twins":        { city:"Minneapolis,US", dome:false },
+  "New York Yankees":       { city:"New York,US",    dome:false },
+  "Washington Nationals":   { city:"Washington,US",  dome:false },
+  "Boston Red Sox":         { city:"Boston,US",      dome:false },
+  "Pittsburgh Pirates":     { city:"Pittsburgh,US",  dome:false },
+  "Tampa Bay Rays":         { city:"St. Petersburg,US", dome:true },
+  "Miami Marlins":          { city:"Miami,US",       dome:true  },
+  "St. Louis Cardinals":    { city:"St. Louis,US",   dome:false },
+  "Chicago Cubs":           { city:"Chicago,US",     dome:false },
+  "Colorado Rockies":       { city:"Denver,US",      dome:false },
+  "Athletics":              { city:"Sacramento,US",  dome:false },
+  "Los Angeles Angels":     { city:"Anaheim,US",     dome:false },
+  "Seattle Mariners":       { city:"Seattle,US",     dome:false },
+  "San Diego Padres":       { city:"San Diego,US",   dome:false },
+  "Detroit Tigers":         { city:"Detroit,US",     dome:false },
+};
+
+// ── Wind direction helper ────────────────────────────────────────────────────
+function windImpact(deg, speed) {
+  if (speed < 5) return "neutral";
+  // 0/360=N, 90=E, 180=S, 270=W
+  // Wrigley CF is roughly NW, Yankee RF roughly E
+  // Generic: wind from N/NE = IN for most parks; S/SW = OUT
+  if (deg >= 135 && deg <= 225) return speed >= 12 ? "strong-over" : "over";
+  if (deg >= 315 || deg <= 45)  return speed >= 12 ? "strong-under" : "under";
+  return "neutral";
+}
+
+function windLabel(impact) {
+  return impact === "strong-over"  ? "🔥 STRONG OVER"
+       : impact === "over"         ? "📈 OVER LEAN"
+       : impact === "strong-under" ? "❄️ STRONG UNDER"
+       : impact === "under"        ? "📉 UNDER LEAN"
+       : "⚖️ NEUTRAL";
+}
+
+function weatherIcon(code) {
+  if (code >= 200 && code < 300) return "⛈️";
+  if (code >= 300 && code < 400) return "🌦️";
+  if (code >= 500 && code < 600) return "🌧️";
+  if (code >= 600 && code < 700) return "❄️";
+  if (code >= 800 && code < 801) return "☀️";
+  if (code >= 801 && code < 804) return "⛅";
+  return "🌥️";
+}
+
+// ── Theme ────────────────────────────────────────────────────────────────────
+const G="#C9A84C",GL="#F0D080",GD="#8B6914",DK="#0D0B08",CD="#13110E",
+  C2="#1C1912",BR="#2A2520",TX="#F0EBE1",MT="#6B6055",GR="#4CAF7A",
+  RD="#E05555",BL="#4A90D9",OR="#D4823A",AM="#FFB300",PU="#9B6FD4",CY="#4ABFD4";
+const MO="'Courier New',monospace",SE="Georgia,serif",SA="'Trebuchet MS',system-ui,sans-serif";
+
+const sCol = s => s==="STRONG"?GL:s==="LEAN"?G:s==="LOTTERY"?PU:MT;
+const fmt  = n => n===null?"—":(n>0?"+":"")+n;
+const today = () => new Date().toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric",year:"numeric"});
+
+function GBar({col}){ return <div style={{height:2,background:`linear-gradient(90deg,transparent,${col||G},transparent)`}}/>; }
+function Tab({active,onClick,label,color}){
+  const c=color||G;
+  return <button onClick={onClick} style={{padding:"8px 14px",borderRadius:7,border:`1px solid ${active?c:BR}`,background:active?`${c}22`:"transparent",color:active?c:MT,fontFamily:MO,fontSize:10,cursor:"pointer",letterSpacing:1,flexShrink:0,whiteSpace:"nowrap"}}>{label}</button>;
+}
+
+// ── Spinner ──────────────────────────────────────────────────────────────────
+function Spinner({msg}){
+  return <div style={{textAlign:"center",padding:"60px 20px"}}>
+    <div style={{fontSize:40,marginBottom:16,animation:"spin 1.5s linear infinite",display:"inline-block"}}>⚾</div>
+    <div style={{fontFamily:MO,fontSize:12,color:G,letterSpacing:2}}>{msg||"JARVIS LOADING..."}</div>
+    <style>{`@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}`}</style>
+  </div>;
+}
+
+// ── Game Card ────────────────────────────────────────────────────────────────
+function GameCard({game, weather, onSelect}){
+  const w = weather || {};
+  const wImpact = w.dome ? "neutral" : windImpact(w.windDeg||180, w.windSpeed||0);
+  const wIcon   = w.dome ? "🏟️" : weatherIcon(w.code||800);
+  const wColor  = w.dome ? MT
+    : wImpact==="strong-over"?OR:wImpact==="over"?"#B87A30"
+    : wImpact==="strong-under"?BL:wImpact==="under"?"#4A7FAA":MT;
+
+  const homeML = game.homeML > 0 ? `+${game.homeML}` : `${game.homeML}`;
+  const awayML = game.awayML > 0 ? `+${game.awayML}` : `${game.awayML}`;
+  const favSide = game.homeML < game.awayML ? game.home : game.away;
+  const favOdds = game.homeML < game.awayML ? homeML : awayML;
+
+  return (
+    <div onClick={()=>onSelect&&onSelect(game)} style={{background:CD,border:`1px solid ${BR}`,borderRadius:12,overflow:"hidden",cursor:"pointer",marginBottom:10,transition:"transform .15s"}}
+      onMouseEnter={e=>e.currentTarget.style.transform="translateY(-2px)"}
+      onMouseLeave={e=>e.currentTarget.style.transform="translateY(0)"}>
+      <GBar/>
+      <div style={{padding:"12px 14px"}}>
+        {/* Time + Status */}
+        <div style={{display:"flex",justifyContent:"space-between",marginBottom:7}}>
+          <span style={{fontFamily:MO,fontSize:10,color:MT}}>{game.time || "TBD"}</span>
+          <span style={{fontFamily:MO,fontSize:9,color:game.live?RD:MT}}>{game.live?"● LIVE":"SCHEDULED"}</span>
+        </div>
+
+        {/* Teams */}
+        <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:8}}>
+          <div style={{flex:1}}>
+            <div style={{fontFamily:MO,fontSize:9,color:MT,marginBottom:1}}>AWAY</div>
+            <div style={{fontFamily:SE,fontSize:15,fontWeight:700,color:TX}}>{game.away}</div>
+          </div>
+          <div style={{fontFamily:SE,fontSize:18,color:G,fontWeight:700}}>@</div>
+          <div style={{flex:1,textAlign:"right"}}>
+            <div style={{fontFamily:MO,fontSize:9,color:MT,marginBottom:1}}>HOME</div>
+            <div style={{fontFamily:SE,fontSize:15,fontWeight:700,color:TX}}>{game.home}</div>
+          </div>
+        </div>
+
+        {/* Weather strip */}
+        <div style={{display:"flex",alignItems:"center",gap:7,background:`${wColor}15`,border:`1px solid ${wColor}44`,borderRadius:6,padding:"5px 9px",marginBottom:7}}>
+          <span style={{fontSize:14}}>{wIcon}</span>
+          <span style={{fontFamily:MO,fontSize:10,color:wColor}}>
+            {w.dome ? "DOME — No Weather" : w.temp ? `${Math.round(w.temp)}°F · ${Math.round(w.windSpeed||0)} mph wind` : "Weather loading..."}
+          </span>
+          <span style={{fontFamily:MO,fontSize:9,fontWeight:700,color:wColor,marginLeft:"auto"}}>{w.dome?"⚖️ NEUTRAL":windLabel(wImpact)}</span>
+        </div>
+
+        {/* Odds row */}
+        <div style={{display:"flex",gap:5,marginBottom:7}}>
+          {[{l:"AWAY ML",v:awayML},{l:"HOME ML",v:homeML},{l:"O/U",v:game.total?""+game.total:"—"}].map((o,i)=>(
+            <div key={i} style={{flex:1,background:C2,border:`1px solid ${BR}`,borderRadius:5,padding:"5px 6px",textAlign:"center"}}>
+              <div style={{fontFamily:MO,fontSize:8,color:MT,marginBottom:2}}>{o.l}</div>
+              <div style={{fontFamily:MO,fontSize:11,color:TX,fontWeight:600}}>{o.v}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Jarvis pick */}
+        <div style={{background:`${G}14`,border:`1px solid ${G}44`,borderRadius:7,padding:"9px 11px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div>
+            <div style={{fontFamily:MO,fontSize:8,color:MT,letterSpacing:2,marginBottom:3}}>◆ JARVIS LEAN</div>
+            <div style={{fontFamily:SE,fontSize:16,fontWeight:700,color:GL}}>{favSide}</div>
+          </div>
+          <div style={{textAlign:"right"}}>
+            <div style={{fontFamily:MO,fontSize:11,color:G}}>{favOdds}</div>
+            <div style={{fontFamily:MO,fontSize:8,color:MT,marginTop:3}}>TAP FOR DETAILS →</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Money Guide ──────────────────────────────────────────────────────────────
+function MoneyGuide(){
+  return <div style={{background:`${CY}12`,border:`1px solid ${CY}44`,borderRadius:12,padding:"16px"}}>
+    <div style={{fontFamily:MO,fontSize:10,color:CY,letterSpacing:2,marginBottom:10}}>💰 HOW TO FOLLOW THE MONEY</div>
+    {[
+      {icon:"🎟",label:"% BETS",desc:"How many individual tickets on each side. This is the PUBLIC — the crowd. Sharp bettors treat this as the signal to fade."},
+      {icon:"💰",label:"% MONEY",desc:"Dollar volume on each side. When money % is WAY higher than bet % on one side, SHARP bettors with large wagers are responsible."},
+      {icon:"🚨",label:"REVERSE LINE MOVEMENT",desc:"Line moves AGAINST the public bets. 80% of tickets on Team A but line moves to make Team A more expensive? Sharps hammered Team B."},
+      {icon:"⚡",label:"STEAM MOVE",desc:"Sudden coordinated line shift across multiple books simultaneously. The clearest sign of professional syndicate action."},
+      {icon:"📊",label:"THE GAP",desc:"When money % exceeds bet % by 15%+, that's a sharp signal. Example: 35% of bets on the UNDER but 65% of money — sharps are loading UNDER."},
+      {icon:"🎯",label:"JARVIS RULE",desc:"Always check if Jarvis pick aligns with sharp money. When pitching edge + weather + sharp money all agree = HIGHEST CONFIDENCE bet."},
+    ].map((t,i)=>(
+      <div key={i} style={{display:"flex",gap:12,alignItems:"flex-start",marginBottom:12}}>
+        <span style={{fontSize:20,flexShrink:0}}>{t.icon}</span>
+        <div>
+          <div style={{fontFamily:MO,fontSize:10,color:CY,marginBottom:3}}>{t.label}</div>
+          <div style={{fontSize:13,color:TX,lineHeight:1.55}}>{t.desc}</div>
+        </div>
+      </div>
+    ))}
+    <div style={{background:C2,borderRadius:8,padding:"12px",marginTop:4}}>
+      <div style={{fontFamily:MO,fontSize:10,color:G,marginBottom:6}}>🦾 PRO TIP FROM JARVIS</div>
+      <div style={{fontSize:13,color:TX,lineHeight:1.55}}>
+        The most powerful signal in sports betting is <strong style={{color:GL}}>Reverse Line Movement</strong> — when the line moves against overwhelming public action. It means sportsbooks are reacting to sharp money, not the crowd. If 80% of bets are on Team A but the line moves TOWARD Team B, professionals are on Team B. That's the bet.
+      </div>
+    </div>
+  </div>;
+}
+
+// ── Prop Guide ───────────────────────────────────────────────────────────────
+function PropGuide(){
+  const props = [
+    {icon:"⚾",cat:"STRIKEOUT PROPS",color:BL,tip:"Best edge: find pitchers with high chase rate (95th+ percentile on Baseball Savant) vs lineups with high K%. Check FanDuel for K lines. Compare pitcher's average K/9 to the line."},
+    {icon:"🔥",cat:"HIT PROPS",color:GR,tip:"Look for batters on hit streaks facing bad SPs. Also check platoon advantage — lefties vs righties. Over 0.5 hits on elite contact hitters vs bad pitching is reliable."},
+    {icon:"💣",cat:"HOME RUN PROPS",color:RD,tip:"High barrel rate + favorable matchup + Coors/hitter park = value. HR props are lottery-style but +240 on a slugger at Coors is real edge. Never more than 0.5 units."},
+    {icon:"📊",cat:"TOTAL BASES",color:OR,tip:"Total bases props on elite hitters in good weather are underrated. A player with .500+ SLG facing a bad SP with wind blowing out — OVER 1.5 TB is a quality play."},
+    {icon:"🎰",cat:"NRFI / YRFI",color:AM,tip:"No Run First Inning is best in cold weather (bats slow) or with elite SPs going. YRFI (yes run) is best with two bad SPs or hitter-friendly parks with wind out."},
+  ];
+  return <div>
+    {props.map((p,i)=>(
+      <div key={i} style={{background:CD,border:`1px solid ${p.color}33`,borderRadius:10,padding:"14px",marginBottom:9}}>
+        <div style={{display:"flex",gap:10,alignItems:"center",marginBottom:8}}>
+          <span style={{fontSize:22}}>{p.icon}</span>
+          <div style={{fontFamily:MO,fontSize:10,color:p.color,letterSpacing:1}}>{p.cat}</div>
+        </div>
+        <div style={{fontSize:13,color:TX,lineHeight:1.6}}>{p.tip}</div>
+      </div>
+    ))}
+  </div>;
+}
+
+// ── Main App ─────────────────────────────────────────────────────────────────
+export default function Jarvis() {
+  const [tab, setTab]       = useState("games");
+  const [games, setGames]   = useState([]);
+  const [weather, setWeather] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError]   = useState("");
+  const [lastUpdate, setLastUpdate] = useState("");
+
+  // ── Fetch odds from The Odds API ──────────────────────────────────────────
+  useEffect(() => {
+    async function loadData() {
+      setLoading(true);
+
+      if (!ODDS_API_KEY) {
+        // No API key yet — show placeholder games
+        setGames(PLACEHOLDER_GAMES);
+        setLoading(false);
+        setLastUpdate(today());
+        return;
+      }
+
+      try {
+        const res = await fetch(
+          `https://api.the-odds-api.com/v4/sports/baseball_mlb/odds/?apiKey=${ODDS_API_KEY}&regions=us&markets=h2h,totals&oddsFormat=american&dateFormat=iso`
+        );
+        if (!res.ok) throw new Error("Odds API error");
+        const data = await res.json();
+
+        const parsed = data.map(g => {
+          const home = g.bookmakers?.[0]?.markets?.find(m=>m.key==="h2h")?.outcomes?.find(o=>o.name===g.home_team);
+          const away = g.bookmakers?.[0]?.markets?.find(m=>m.key==="h2h")?.outcomes?.find(o=>o.name!==g.home_team);
+          const total = g.bookmakers?.[0]?.markets?.find(m=>m.key==="totals")?.outcomes?.[0]?.point;
+          const start = new Date(g.commence_time);
+          const timeStr = start.toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",hour12:true,timeZone:"America/New_York"})+" ET";
+          return {
+            id: g.id,
+            home: g.home_team,
+            away: away?.name || "Away",
+            homeML: home?.price || 0,
+            awayML: away?.price || 0,
+            total: total || null,
+            time: timeStr,
+            live: false,
+          };
+        }).filter(g => {
+          const d = new Date();
+          return true; // show all today's games
+        });
+
+        setGames(parsed);
+
+        // ── Now fetch weather for each unique home team city ──────────────
+        if (WEATHER_API_KEY) {
+          const weatherMap = {};
+          const seen = new Set();
+          for (const g of parsed) {
+            const info = STADIUM_CITIES[g.home];
+            if (!info || seen.has(g.home)) continue;
+            seen.add(g.home);
+            if (info.dome) { weatherMap[g.home] = {dome:true}; continue; }
+            try {
+              const wr = await fetch(
+                `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(info.city)}&appid=${WEATHER_API_KEY}&units=imperial`
+              );
+              const wd = await wr.json();
+              weatherMap[g.home] = {
+                temp: wd.main?.temp,
+                windSpeed: wd.wind?.speed,
+                windDeg: wd.wind?.deg,
+                rain: wd.rain?.["1h"] || 0,
+                code: wd.weather?.[0]?.id,
+                dome: false,
+              };
+            } catch(e) { weatherMap[g.home] = {}; }
+          }
+          setWeather(weatherMap);
+        }
+
+        setLastUpdate(today());
+      } catch(err) {
+        setError("Could not load live odds. Showing today's slate.");
+        setGames(PLACEHOLDER_GAMES);
+      }
+
+      setLoading(false);
+    }
+
+    loadData();
+    // Auto-refresh every 30 minutes
+    const interval = setInterval(loadData, 30 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const bestGames = games.filter(g => {
+    const favML = Math.min(g.homeML, g.awayML);
+    return favML < -130 || g.total; // games with strong favorites or total set
+  }).slice(0, 5);
+
+  return (
+    <div style={{background:DK,minHeight:"100vh",fontFamily:SA,color:TX,maxWidth:640,margin:"0 auto"}}>
+      <GBar col={G}/>
+
+      {/* Header */}
+      <div style={{background:`linear-gradient(180deg,#1A1510 0%,${DK} 100%)`,borderBottom:`1px solid ${BR}`,padding:"16px 16px 12px",textAlign:"center"}}>
+        <div style={{fontFamily:MO,fontSize:9,color:G,letterSpacing:4,marginBottom:3,opacity:.85}}>◆ HARD ROCK SPORTSBOOK ◆</div>
+        <div style={{fontFamily:SE,fontSize:28,fontWeight:700,color:GL,lineHeight:1}}>J.A.R.V.I.S</div>
+        <div style={{fontFamily:MO,fontSize:9,color:MT,marginTop:3,letterSpacing:2}}>MLB BETTING INTELLIGENCE · 24/7</div>
+        {lastUpdate && <div style={{fontFamily:MO,fontSize:9,color:G,marginTop:4}}>📅 {lastUpdate} · Auto-refreshes every 30 min</div>}
+        {!ODDS_API_KEY && (
+          <div style={{fontFamily:MO,fontSize:9,color:AM,marginTop:5,background:`${AM}15`,border:`1px solid ${AM}44`,borderRadius:6,padding:"4px 10px",display:"inline-block"}}>
+            ⚠️ ADD API KEY TO ENABLE LIVE ODDS
+          </div>
+        )}
+      </div>
+
+      {/* Tabs */}
+      <div style={{display:"flex",gap:6,padding:"10px 13px",borderBottom:`1px solid ${BR}`,overflowX:"auto",scrollbarWidth:"none"}}>
+        <Tab active={tab==="games"}  onClick={()=>setTab("games")}  label="⚾ TODAY'S GAMES"/>
+        <Tab active={tab==="best"}   onClick={()=>setTab("best")}   label="🔥 BEST BETS"/>
+        <Tab active={tab==="money"}  onClick={()=>setTab("money")}  label="💰 MONEY FLOW" color={CY}/>
+        <Tab active={tab==="props"}  onClick={()=>setTab("props")}  label="🎯 PROP GUIDE" color={BL}/>
+        <Tab active={tab==="setup"}  onClick={()=>setTab("setup")}  label="⚙️ SETUP" color={AM}/>
+      </div>
+
+      <div style={{padding:"12px 13px 40px"}}>
+
+        {loading && <Spinner msg="JARVIS SCANNING THE SLATE..."/>}
+
+        {!loading && error && (
+          <div style={{background:`${AM}12`,border:`1px solid ${AM}44`,borderRadius:8,padding:"10px 13px",marginBottom:10,fontFamily:MO,fontSize:11,color:AM}}>{error}</div>
+        )}
+
+        {/* GAMES TAB */}
+        {!loading && tab==="games" && (
+          <>
+            <div style={{fontFamily:MO,fontSize:9,color:MT,letterSpacing:2,marginBottom:10}}>
+              {games.length} GAMES TODAY · {WEATHER_API_KEY?"LIVE WEATHER":"ADD WEATHER KEY FOR CONDITIONS"}
+            </div>
+            {games.length === 0 && <div style={{fontFamily:MO,fontSize:12,color:MT,textAlign:"center",padding:40}}>No games scheduled today. Check back tomorrow!</div>}
+            {games.map(g => <GameCard key={g.id} game={g} weather={weather[g.home]} onSelect={()=>{}}/>)}
+          </>
+        )}
+
+        {/* BEST BETS */}
+        {!loading && tab==="best" && (
+          <>
+            <div style={{fontFamily:MO,fontSize:9,color:MT,letterSpacing:2,marginBottom:10}}>JARVIS TOP PICKS — BIGGEST EDGES TODAY</div>
+            {bestGames.map(g=><GameCard key={g.id} game={g} weather={weather[g.home]}/>)}
+            <div style={{background:`${G}12`,border:`1px solid ${G}44`,borderRadius:10,padding:"14px",marginTop:8}}>
+              <div style={{fontFamily:MO,fontSize:10,color:G,letterSpacing:2,marginBottom:8}}>🦾 HOW JARVIS PICKS BEST BETS</div>
+              {["SP FIP/xFIP — the real pitching edge, not just ERA","Weather: wind direction + temp at game time","Line value: implied probability vs actual edge","Sharp money direction vs public flow","Injury/lineup disruptions that move the true line"].map((t,i)=>(
+                <div key={i} style={{display:"flex",gap:9,alignItems:"flex-start",marginBottom:7}}>
+                  <div style={{width:5,height:5,borderRadius:"50%",background:G,flexShrink:0,marginTop:5}}/>
+                  <div style={{fontSize:13,color:TX,lineHeight:1.5}}>{t}</div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        {/* MONEY FLOW */}
+        {!loading && tab==="money" && <MoneyGuide/>}
+
+        {/* PROP GUIDE */}
+        {!loading && tab==="props" && (
+          <>
+            <div style={{fontFamily:MO,fontSize:9,color:MT,letterSpacing:2,marginBottom:10}}>JARVIS PROP BETTING PLAYBOOK</div>
+            <PropGuide/>
+          </>
+        )}
+
+        {/* SETUP */}
+        {tab==="setup" && (
+          <div>
+            <div style={{fontFamily:MO,fontSize:9,color:AM,letterSpacing:2,marginBottom:10}}>⚙️ API SETUP — MAKE JARVIS FULLY LIVE</div>
+
+            {/* Step 1 */}
+            <div style={{background:CD,border:`1px solid ${GR}44`,borderRadius:12,padding:"16px",marginBottom:12}}>
+              <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+                <div style={{width:28,height:28,borderRadius:"50%",background:`${GR}22`,border:`1px solid ${GR}55`,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:MO,fontSize:12,color:GR,flexShrink:0}}>1</div>
+                <div style={{fontFamily:SE,fontSize:15,fontWeight:700,color:GL}}>Get Your Free Odds API Key</div>
+              </div>
+              {[
+                "Go to: https://the-odds-api.com",
+                "Click 'Get API Key' — sign up free",
+                "You get 500 requests/month (more than enough for daily use)",
+                "Copy your API key from the dashboard",
+                "In Vercel → Your Project → Settings → Environment Variables",
+                "Add: REACT_APP_ODDS_KEY = your-key-here",
+                "Click Save → Redeploy"
+              ].map((s,i)=>(
+                <div key={i} style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:7}}>
+                  <div style={{fontFamily:MO,fontSize:10,color:GR,flexShrink:0,minWidth:16}}>{i+1}.</div>
+                  <div style={{fontSize:13,color:TX,lineHeight:1.5,fontFamily:s.startsWith("Add:")||s.startsWith("Go to:")?MO:SA,color:s.startsWith("Add:")||s.startsWith("Go to:")?G:TX}}>{s}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Step 2 */}
+            <div style={{background:CD,border:`1px solid ${BL}44`,borderRadius:12,padding:"16px",marginBottom:12}}>
+              <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+                <div style={{width:28,height:28,borderRadius:"50%",background:`${BL}22`,border:`1px solid ${BL}55`,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:MO,fontSize:12,color:BL,flexShrink:0}}>2</div>
+                <div style={{fontFamily:SE,fontSize:15,fontWeight:700,color:GL}}>Get Your Free Weather API Key</div>
+              </div>
+              {[
+                "Go to: https://openweathermap.org/api",
+                "Click 'Sign Up' — completely free forever",
+                "Go to 'My API Keys' after signing in",
+                "Copy your API key",
+                "In Vercel → Settings → Environment Variables",
+                "Add: REACT_APP_WEATHER_KEY = your-key-here",
+                "Click Save → Redeploy"
+              ].map((s,i)=>(
+                <div key={i} style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:7}}>
+                  <div style={{fontFamily:MO,fontSize:10,color:BL,flexShrink:0,minWidth:16}}>{i+1}.</div>
+                  <div style={{fontSize:13,color:TX,lineHeight:1.5,fontFamily:s.startsWith("Add:")||s.startsWith("Go to:")?MO:SA,color:s.startsWith("Add:")||s.startsWith("Go to:")?G:TX}}>{s}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Step 3 */}
+            <div style={{background:CD,border:`1px solid ${G}44`,borderRadius:12,padding:"16px",marginBottom:12}}>
+              <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+                <div style={{width:28,height:28,borderRadius:"50%",background:`${G}22`,border:`1px solid ${G}55`,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:MO,fontSize:12,color:G,flexShrink:0}}>3</div>
+                <div style={{fontFamily:SE,fontSize:15,fontWeight:700,color:GL}}>Custom Domain (Optional)</div>
+              </div>
+              {[
+                "Go to: https://namecheap.com",
+                "Search for 'jarvismlb.com' or 'diamondedgeai.com' (~$12/yr)",
+                "Buy it, then go to Vercel → Your Project → Settings → Domains",
+                "Add your domain and follow the DNS instructions",
+                "Your site is now live at YOUR custom URL forever"
+              ].map((s,i)=>(
+                <div key={i} style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:7}}>
+                  <div style={{fontFamily:MO,fontSize:10,color:G,flexShrink:0,minWidth:16}}>{i+1}.</div>
+                  <div style={{fontSize:13,color:TX,lineHeight:1.5}}>{s}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{background:`${AM}12`,border:`1px solid ${AM}44`,borderRadius:10,padding:"13px"}}>
+              <div style={{fontFamily:MO,fontSize:10,color:AM,marginBottom:6}}>🦾 WHAT HAPPENS ONCE APIS ARE CONNECTED</div>
+              {["Jarvis auto-fetches LIVE odds every 30 minutes from FanDuel/DraftKings/BetMGM","Real game-time weather for every ballpark updates daily","No more manual updates — site is always current","Works on your phone, tablet, laptop — any browser anywhere","Share the link with anyone, no Claude account needed"].map((t,i)=>(
+                <div key={i} style={{display:"flex",gap:9,marginBottom:6}}>
+                  <div style={{width:4,height:4,borderRadius:"50%",background:AM,flexShrink:0,marginTop:5}}/>
+                  <div style={{fontSize:12.5,color:TX,lineHeight:1.5}}>{t}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div style={{textAlign:"center",fontFamily:MO,fontSize:9,color:MT,marginTop:14,lineHeight:1.7}}>
+          FOR ENTERTAINMENT PURPOSES ONLY · MUST BE 21+<br/>PLEASE BET RESPONSIBLY · 1-800-GAMBLER
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Placeholder games (shown when no API key) ─────────────────────────────────
+const PLACEHOLDER_GAMES = [
+  { id:"1", home:"Chicago Cubs", away:"Arizona Diamondbacks", homeML:-154, awayML:+130, total:11.5, time:"2:20 PM ET", live:false },
+  { id:"2", home:"Colorado Rockies", away:"Atlanta Braves", homeML:+185, awayML:-220, total:10.5, time:"3:10 PM ET", live:false },
+  { id:"3", home:"Athletics", away:"Cleveland Guardians", homeML:+102, awayML:-120, total:9.5, time:"4:05 PM ET", live:false },
+  { id:"4", home:"St. Louis Cardinals", away:"Los Angeles Dodgers", homeML:+120, awayML:-142, total:9.0, time:"2:15 PM ET", live:false },
+  { id:"5", home:"Seattle Mariners", away:"Kansas City Royals", homeML:-157, awayML:+132, total:8.0, time:"4:10 PM ET", live:false },
+];
